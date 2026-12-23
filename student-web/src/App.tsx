@@ -25,9 +25,38 @@ type MenuItem = {
   name: string
   description?: string
   price: number
+  stockQuantity: number
   imageUrl?: string
   dietaryType?: DietaryType
   category: MenuCategory
+}
+type CartQuantities = Record<string, number>
+type CheckoutStart = { orderId: string; razorpayOrderId: string; keyId: string; amount: number; currency: 'INR' }
+type CheckoutSuccess = { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string }
+type CheckoutFailure = { error?: { code?: string; description?: string; reason?: string } }
+type PickupSlot = { serviceDate: string; startTime: string; endTime: string }
+type PickupConfirmation = { pickupToken: string; pickupOtp?: string; counterNumber?: number; slot: PickupSlot; message?: string }
+type RazorpayOptions = {
+  key: string; amount: number; currency: string; name: string; description: string; order_id: string;
+  handler: (result: CheckoutSuccess) => void; modal: { ondismiss: () => void }
+}
+type RazorpayInstance = { open: () => void; close: () => void; on: (event: 'payment.failed', handler: (result: CheckoutFailure) => void) => void }
+type RazorpayConstructor = new (options: RazorpayOptions) => RazorpayInstance
+declare global { interface Window { Razorpay?: RazorpayConstructor } }
+
+function getSavedCart(): CartQuantities {
+  try {
+    const savedCart: unknown = JSON.parse(sessionStorage.getItem('studentCart') ?? '{}')
+    if (typeof savedCart !== 'object' || savedCart === null || Array.isArray(savedCart)) return {}
+
+    return Object.fromEntries(
+      Object.entries(savedCart).filter((entry): entry is [string, number] =>
+        typeof entry[1] === 'number' && Number.isInteger(entry[1]) && entry[1] > 0,
+      ),
+    )
+  } catch {
+    return {}
+  }
 }
 
 const menuBannerImage = new URL('../../images/image_1.png', import.meta.url).href
@@ -60,8 +89,14 @@ function App() {
   const [dashboardSection, setDashboardSection] = useState<'home' | 'wallet'>('home')
   const [menuFilter, setMenuFilter] = useState<MenuFilter>('all')
   const [menuItems, setMenuItems] = useState<MenuItem[]>([])
+  const [cartQuantities, setCartQuantities] = useState<CartQuantities>(getSavedCart)
+  const [selectedMenuItem, setSelectedMenuItem] = useState<MenuItem | null>(null)
   const [isLoadingMenu, setIsLoadingMenu] = useState(true)
   const [menuError, setMenuError] = useState('')
+  const [isCheckingOut, setIsCheckingOut] = useState(false)
+  const [checkoutMessage, setCheckoutMessage] = useState('')
+  const [confirmedSlot, setConfirmedSlot] = useState<PickupSlot | null>(null)
+  const [pickupConfirmation, setPickupConfirmation] = useState<PickupConfirmation | null>(null)
 
   const matchesFilter = (item: MenuItem, filter: MenuFilter) => {
     if (filter === 'all') return true
@@ -70,8 +105,134 @@ function App() {
   }
 
   const visibleMenuItems = menuItems.filter((item) => matchesFilter(item, menuFilter))
+  const cartItems = menuItems
+    .filter((item) => (cartQuantities[item.id] ?? 0) > 0)
+    .map((item) => ({ item, quantity: cartQuantities[item.id] ?? 0 }))
+  const cartCount = Object.values(cartQuantities).reduce((total, quantity) => total + quantity, 0)
+  const cartSubtotal = cartItems.reduce((total, { item, quantity }) => total + item.price * quantity, 0)
 
   const menuCount = (filter: MenuFilter) => menuItems.filter((item) => matchesFilter(item, filter)).length
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('studentCart', JSON.stringify(cartQuantities))
+    } catch {
+      setMenuError('Could not save your tray in this browser session.')
+    }
+  }, [cartQuantities])
+
+  useEffect(() => {
+    if (!selectedMenuItem) return
+
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setSelectedMenuItem(null)
+    }
+
+    document.addEventListener('keydown', closeOnEscape)
+    return () => document.removeEventListener('keydown', closeOnEscape)
+  }, [selectedMenuItem])
+
+  function changeCartQuantity(itemId: string, change: number) {
+    setCartQuantities((current) => {
+      const nextQuantity = (current[itemId] ?? 0) + change
+      const updated = { ...current }
+      if (nextQuantity <= 0) delete updated[itemId]
+      else updated[itemId] = nextQuantity
+      return updated
+    })
+  }
+
+  function scrollToTray() {
+    document.getElementById('student-tray')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+
+  async function handleCheckout() {
+    const token = sessionStorage.getItem('studentToken')
+    if (!token || cartItems.length === 0) return
+
+    setIsCheckingOut(true)
+    setCheckoutMessage('')
+    setConfirmedSlot(null)
+    setPickupConfirmation(null)
+    try {
+      const startResponse = await fetch('/api/orders/checkout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: cartItems.map(({ item, quantity }) => ({ menuItemId: item.id, quantity })) }),
+      })
+      const startResult = await startResponse.json() as CheckoutStart & { message?: string }
+      if (!startResponse.ok) throw new Error(startResult.message || 'Could not start checkout.')
+
+      if (!window.Razorpay) {
+        await new Promise<void>((resolve, reject) => {
+          const script = document.createElement('script')
+          script.src = 'https://checkout.razorpay.com/v1/checkout.js'
+          script.onload = () => resolve()
+          script.onerror = () => reject(new Error('Could not load Razorpay Checkout.'))
+          document.body.appendChild(script)
+        })
+      }
+      if (!window.Razorpay) throw new Error('Razorpay Checkout is unavailable.')
+
+      const checkout = new window.Razorpay({
+        key: startResult.keyId,
+        amount: startResult.amount,
+        currency: startResult.currency,
+        name: 'VBIT Campus Canteen',
+        description: 'Student canteen order',
+        order_id: startResult.razorpayOrderId,
+        handler: async (paymentResult) => {
+          try {
+            const verifyResponse = await fetch(`/api/orders/${startResult.orderId}/verify-payment`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                razorpayPaymentId: paymentResult.razorpay_payment_id,
+                razorpayOrderId: paymentResult.razorpay_order_id,
+                razorpaySignature: paymentResult.razorpay_signature,
+              }),
+            })
+            const verifyResult = await verifyResponse.json() as Partial<PickupConfirmation>
+            if (!verifyResponse.ok || !verifyResult.slot) throw new Error(verifyResult.message || 'Payment confirmation is pending.')
+            setConfirmedSlot(verifyResult.slot)
+            if (verifyResult.pickupToken) {
+              setPickupConfirmation({
+                pickupToken: verifyResult.pickupToken,
+                pickupOtp: verifyResult.pickupOtp,
+                counterNumber: verifyResult.counterNumber,
+                slot: verifyResult.slot,
+                message: verifyResult.message,
+              })
+            }
+            setCartQuantities({})
+            setCheckoutMessage(verifyResult.pickupToken
+              ? 'Payment confirmed. Show this token and OTP at pickup:'
+              : verifyResult.message || 'Payment confirmed. Your pickup window is assigned:')
+          } catch (error: unknown) {
+            setCheckoutMessage(error instanceof Error ? error.message : 'Could not confirm payment. Please check Wallet & Orders or contact the canteen.')
+          } finally {
+            setIsCheckingOut(false)
+          }
+        },
+        modal: { ondismiss: () => setIsCheckingOut(false) },
+      })
+      checkout.on('payment.failed', ({ error }) => {
+        const details = [error?.reason, error?.code].filter(Boolean).join(' · ')
+        const message = error?.description || 'Payment failed. Please try another payment method.'
+        setCheckoutMessage(details ? `${message} (${details})` : message)
+        checkout.close()
+        setIsCheckingOut(false)
+        void fetch(`/api/orders/${startResult.orderId}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => undefined)
+      })
+      checkout.open()
+    } catch (error: unknown) {
+      setCheckoutMessage(error instanceof Error ? error.message : 'Could not reach checkout. Please try again.')
+      setIsCheckingOut(false)
+    }
+  }
 
   useEffect(() => {
     async function loadMenu() {
@@ -168,6 +329,8 @@ function App() {
 
   function handleSignOut() {
     sessionStorage.removeItem('studentToken')
+    sessionStorage.removeItem('studentCart')
+    setCartQuantities({})
     setStudent(null)
     setMessage('')
     setScreen('welcome')
@@ -252,7 +415,7 @@ function App() {
                   <h2 id="menu-heading">All {menuItems.length} items</h2>
                   <p className="menu-count">Showing {visibleMenuItems.length} items</p>
                 </div>
-                <button className="tray-button" type="button" disabled>Tray <span>(0)</span></button>
+                <button className="tray-button" type="button" onClick={scrollToTray}>Tray <span>({cartCount})</span></button>
               </div>
 
               <div className="menu-filters" role="group" aria-label="Filter menu items">
@@ -278,27 +441,63 @@ function App() {
                   <p role="status">No available items in this category yet.</p>
                 ) : visibleMenuItems.map((item, index) => (
                   <article className="menu-item-card" key={item.id}>
-                    <div className={`menu-item-art menu-art-${index % 4}`} aria-hidden="true">
-                      {item.imageUrl ? <img src={item.imageUrl} alt="" loading="lazy" /> : item.name.slice(0, 1)}
-                    </div>
-                    <div className="menu-item-details">
-                      <div className="menu-item-meta">{item.dietaryType && <span className={`dietary-label dietary-${item.dietaryType.toLowerCase().replace(/[^a-z]+/g, '-')}`}>{item.dietaryType}</span>}<span>{menuCategories.find((category) => category.id === item.category)?.label}</span></div>
-                      <h3>{item.name}</h3>
-                      {item.description && <p className="menu-item-description">{item.description}</p>}
-                      <div className="menu-item-footer"><strong>&#8377;{item.price}</strong><button type="button" disabled>Add to Tray</button></div>
-                    </div>
+                    <button className="menu-item-detail-trigger" type="button" onClick={() => setSelectedMenuItem(item)} aria-label={`View details for ${item.name}`}>
+                      <div className={`menu-item-art menu-art-${index % 4}`} aria-hidden="true">
+                        {item.imageUrl ? <img src={item.imageUrl} alt="" loading="lazy" /> : item.name.slice(0, 1)}
+                      </div>
+                      <div className="menu-item-details">
+                        <div className="menu-item-meta">{item.dietaryType && <span className={`dietary-label dietary-${item.dietaryType.toLowerCase().replace(/[^a-z]+/g, '-')}`}>{item.dietaryType}</span>}<span>{menuCategories.find((category) => category.id === item.category)?.label}</span></div>
+                        <h3>{item.name}</h3>
+                        {item.description && <p className="menu-item-description">{item.description}</p>}
+                      </div>
+                    </button>
+                    <div className="menu-item-footer"><strong>₹{item.price}</strong><button type="button" disabled={item.stockQuantity <= 0} onClick={() => changeCartQuantity(item.id, 1)}>{item.stockQuantity <= 0 ? 'Sold out' : cartQuantities[item.id] ? 'Add another' : 'Add to Tray'}</button></div>
                   </article>
                 ))}
               </div>
             </section>
 
-            <aside className="tray-card" aria-labelledby="tray-heading">
-              <div className="tray-heading-row"><h2 id="tray-heading">Your Pre-Order Tray</h2><span>0 items</span></div>
-              <div className="tray-empty"><span className="tray-empty-icon" aria-hidden="true">▱</span><p>Your tray is empty.</p><small>Ordering will be available in a later feature.</small></div>
-              <div className="tray-total"><span>Total</span><strong>&#8377;0</strong></div>
-              <button className="primary-button tray-pay-button" type="button" disabled>Pay with Meal Wallet</button>
+            <aside className="tray-card" id="student-tray" aria-labelledby="tray-heading">
+              <div className="tray-heading-row"><h2 id="tray-heading">Your Pre-Order Tray</h2><span>{cartCount} {cartCount === 1 ? 'item' : 'items'}</span></div>
+              {cartCount === 0 ? (
+                <div className="tray-empty"><span className="tray-empty-icon" aria-hidden="true">▱</span><p>Your tray is empty.</p><small>Add menu items to build your order.</small></div>
+              ) : (
+                <div className="tray-items">
+                  {cartItems.map(({ item, quantity }) => (
+                    <div className="tray-item" key={item.id}>
+                      <div className="tray-item-copy"><strong>{item.name}</strong><small>₹{(item.price * quantity).toFixed(2)}</small></div>
+                      <div className="quantity-controls" aria-label={`${item.name} quantity`}>
+                        <button type="button" aria-label={`Remove one ${item.name}`} onClick={() => changeCartQuantity(item.id, -1)}>−</button>
+                        <span>{quantity}</span>
+                        <button type="button" aria-label={`Add one ${item.name}`} onClick={() => changeCartQuantity(item.id, 1)}>+</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="tray-total"><span>Subtotal</span><strong>₹{cartSubtotal.toFixed(2)}</strong></div>
+              <p className="tray-next-step">Your pickup time will be assigned after payment verification.</p>
+              {checkoutMessage && <p className="form-message" role="status">{checkoutMessage}{pickupConfirmation && <strong className="confirmed-pickup">Token: {pickupConfirmation.pickupToken}{pickupConfirmation.pickupOtp && ` · OTP: ${pickupConfirmation.pickupOtp}`}{pickupConfirmation.counterNumber && ` · Counter ${pickupConfirmation.counterNumber}`}</strong>}{confirmedSlot && <strong className="confirmed-pickup">Pickup: {confirmedSlot.serviceDate} · {confirmedSlot.startTime}–{confirmedSlot.endTime}</strong>}</p>}
+              <button className="primary-button tray-pay-button" type="button" disabled={cartCount === 0 || isCheckingOut} onClick={() => void handleCheckout()}>{isCheckingOut ? 'Opening secure checkout…' : 'Continue to payment'}</button>
             </aside>
           </div>
+
+          {selectedMenuItem && (
+            <div className="menu-modal-backdrop" role="presentation" onMouseDown={() => setSelectedMenuItem(null)}>
+              <section className="menu-detail-modal" role="dialog" aria-modal="true" aria-labelledby="menu-detail-title" onMouseDown={(event) => event.stopPropagation()}>
+                <button className="menu-modal-close" type="button" onClick={() => setSelectedMenuItem(null)} aria-label="Close item details">×</button>
+                <div className="menu-detail-image">
+                  {selectedMenuItem.imageUrl ? <img src={selectedMenuItem.imageUrl} alt={selectedMenuItem.name} /> : <span aria-hidden="true">{selectedMenuItem.name.slice(0, 1)}</span>}
+                </div>
+                <div className="menu-detail-content">
+                  <div className="menu-detail-meta"><span>{menuCategories.find((category) => category.id === selectedMenuItem.category)?.label}</span>{selectedMenuItem.dietaryType && <span className={`dietary-label dietary-${selectedMenuItem.dietaryType.toLowerCase().replace(/[^a-z]+/g, '-')}`}>{selectedMenuItem.dietaryType}</span>}</div>
+                  <h2 id="menu-detail-title">{selectedMenuItem.name}</h2>
+                  <p className="menu-detail-description">{selectedMenuItem.description || 'No description available for this item.'}</p>
+                  <div className="menu-detail-action"><strong>₹{selectedMenuItem.price}</strong><button className="primary-button" type="button" disabled={selectedMenuItem.stockQuantity <= 0} onClick={() => { changeCartQuantity(selectedMenuItem.id, 1); setSelectedMenuItem(null) }}>{selectedMenuItem.stockQuantity <= 0 ? 'Sold out' : 'Add to Tray'}</button></div>
+                </div>
+              </section>
+            </div>
+          )}
 
           <footer className="dashboard-footer"><span>Vignana Bharathi College Canteen &bull; Trupthi Block Ground Floor</span><span>Pre-order cutoff 15 mins before break &bull; Support Desk Ext. 402</span></footer>
         </section>

@@ -9,6 +9,7 @@ const menuItemFields = z.object({
   name: z.string().trim().min(2).max(100),
   description: z.string().trim().max(300).optional(),
   price: z.number().finite().min(0),
+  stockQuantity: z.number().int().min(0),
   category: z.enum(["tiffins", "lunch", "puffs-snacks", "drinks"]),
   dietaryType: z.enum(["Veg", "Egg", "Non-Veg"]).optional(),
   imageUrl: z.string().trim().url().optional().or(z.literal("")),
@@ -31,7 +32,7 @@ router.get("/", async (_request, response) => {
   try {
     const items = await MenuItem.find({ isAvailable: true })
       .sort({ category: 1, name: 1 })
-      .select("name description price category dietaryType imageUrl isAvailable");
+      .select("name description price stockQuantity category dietaryType imageUrl isAvailable");
 
     return response.json({ items });
   } catch (error) {
