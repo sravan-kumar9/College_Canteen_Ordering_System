@@ -6,7 +6,91 @@ const requireCanteen = require("../middleware/requireCanteen");
 
 const router = express.Router();
 const counterCount = 3;
-const pickupWindows = new Set(["12:30-13:45", "15:20-16:30"]);
+const pickupWindows = new Set(["12:20-14:00", "15:20-16:30"]);
+
+function getIndiaDate(daysFromToday = 0) {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const date = new Date(`${today}T00:00:00+05:30`);
+  date.setDate(date.getDate() + daysFromToday);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
+}
+
+let lastEnsuredSlotDate = null;
+let ensuringSlotsPromise = null;
+
+async function ensureRollingDemoSlots() {
+  const today = getIndiaDate(0);
+  if (lastEnsuredSlotDate === today) {
+    return;
+  }
+
+  if (ensuringSlotsPromise) {
+    return ensuringSlotsPromise;
+  }
+
+  ensuringSlotsPromise = (async () => {
+    const operations = [];
+    for (let dayOffset = 0; dayOffset < 30; dayOffset += 1) {
+      const serviceDate = getIndiaDate(dayOffset);
+      for (const window of [["12:20", "14:00"], ["15:20", "16:30"]]) {
+        let currentTime = window[0];
+        while (currentTime < window[1]) {
+          const [hour, minute] = currentTime.split(":").map(Number);
+          const nextMinute = hour * 60 + minute + 5;
+          const nextTime = `${String(Math.floor(nextMinute / 60)).padStart(2, "0")}:${String(nextMinute % 60).padStart(2, "0")}`;
+          operations.push({
+            updateOne: {
+              filter: { serviceDate, startTime: currentTime, endTime: nextTime },
+              update: { $setOnInsert: { counterCapacity: 10, capacity: counterCount * 10, counterReservedCounts: [0, 0, 0], isFiveMinuteSlot: true } },
+              upsert: true,
+            },
+          });
+          currentTime = nextTime;
+        }
+      }
+    }
+    await Slot.bulkWrite(operations, { ordered: false });
+    lastEnsuredSlotDate = today;
+  })();
+
+  try {
+    await ensuringSlotsPromise;
+  } finally {
+    ensuringSlotsPromise = null;
+  }
+}
+
+router.get("/", async (_request, response) => {
+  try {
+    await ensureRollingDemoSlots();
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    const currentTime = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date());
+    const slots = await Slot.find({
+      isFiveMinuteSlot: true,
+      isActive: true,
+      $or: [
+        { startTime: { $gte: "12:20" }, endTime: { $lte: "14:00" } },
+        { startTime: { $gte: "15:20" }, endTime: { $lte: "16:30" } },
+      ],
+      $and: [{
+      $or: [
+        { serviceDate: { $gt: today } },
+        { serviceDate: today, startTime: { $gt: currentTime } },
+      ],
+      }],
+      $expr: {
+        $and: [
+          { $lt: ["$reservedCount", "$capacity"] },
+          { $lt: [{ $min: "$counterReservedCounts" }, "$counterCapacity"] },
+        ],
+      },
+    }).sort({ serviceDate: 1, startTime: 1 }).select("serviceDate startTime endTime");
+    return response.json({ slots });
+  } catch (error) {
+    console.error("Loading available pickup slots failed:", error);
+    return response.status(500).json({ message: "Could not load available pickup slots" });
+  }
+});
 
 const createSlotSchema = z.object({
   serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),

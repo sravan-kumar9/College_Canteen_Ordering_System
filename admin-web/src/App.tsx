@@ -44,8 +44,10 @@ type QueueOrder = {
   items: { name: string; quantity: number }[]
   totalAmountPaisa: number
   status: OrderStatus
+  paymentStatus: 'pending' | 'captured' | 'failed' | 'cancelled'
   pickupTokenNumber?: number
   pickupCounterNumber?: number
+  pickupOtpUsedAt?: string
   slotId: { serviceDate: string; startTime: string; endTime: string } | null
   createdAt: string
 }
@@ -57,6 +59,13 @@ type SlotForm = {
 }
 
 type ApiResult<T> = T & { message?: string }
+type DashboardStats = { totalOrders: number; collectedOrders: number; itemsSold: number; revenuePaisa: number }
+
+const API_BASE_URL = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path}`
+}
 
 const categories: { id: Category; label: string }[] = [
   { id: 'tiffins', label: 'Tiffins' },
@@ -77,20 +86,24 @@ const emptyForm: MenuForm = {
 
 const emptySlotForm: SlotForm = {
   serviceDate: '',
-  windowId: '12:30-13:45',
+  windowId: '12:20-14:00',
   capacity: '10',
 }
 
 const pickupWindows = [
-  { id: '12:30-13:45', startTime: '12:30', endTime: '13:45', label: '12:30 PM – 1:45 PM' },
+  { id: '12:20-14:00', startTime: '12:20', endTime: '14:00', label: '12:20 PM – 2:00 PM' },
   { id: '15:20-16:30', startTime: '15:20', endTime: '16:30', label: '3:20 PM – 4:30 PM' },
 ]
+
+const collegeLogo = '/collegeLogo.png'
 
 function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem('canteenToken') ?? '')
   const [items, setItems] = useState<MenuItem[]>([])
   const [slots, setSlots] = useState<PickupSlot[]>([])
   const [orders, setOrders] = useState<QueueOrder[]>([])
+  const [completedOrders, setCompletedOrders] = useState<QueueOrder[]>([])
+  const [selectedCounter, setSelectedCounter] = useState(1)
   const [form, setForm] = useState<MenuForm>(emptyForm)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [isItemFormOpen, setIsItemFormOpen] = useState(false)
@@ -107,20 +120,44 @@ function App() {
   const [isSavingOrderId, setIsSavingOrderId] = useState<string | null>(null)
   const [orderMessage, setOrderMessage] = useState('')
   const [pickupOtps, setPickupOtps] = useState<Record<string, string>>({})
+  const [selectedOrder, setSelectedOrder] = useState<QueueOrder | null>(null)
+  const [dashboardStats, setDashboardStats] = useState<DashboardStats>({ totalOrders: 0, collectedOrders: 0, itemsSold: 0, revenuePaisa: 0 })
+  const [isMenuCatalogOpen, setIsMenuCatalogOpen] = useState(false)
+  const [isKitchenQueueOpen, setIsKitchenQueueOpen] = useState(false)
+  const [isOrderManagementOpen, setIsOrderManagementOpen] = useState(false)
+  const [isCompletedOrdersOpen, setIsCompletedOrdersOpen] = useState(false)
+  const [orderSearch, setOrderSearch] = useState('')
+  const counterOrders = orders.filter((order) => order.pickupCounterNumber === selectedCounter)
+  const normalizedOrderSearch = orderSearch.trim().toLowerCase()
+  const visibleCounterOrders = counterOrders.filter((order) => {
+    if (!normalizedOrderSearch) return true
+    const tokenLabel = order.pickupTokenNumber ? `vb-${String(order.pickupTokenNumber).padStart(3, '0')}` : ''
+    const searchableText = [order.studentId?.name, order.studentId?.email, tokenLabel, String(order.pickupTokenNumber ?? ''), order._id].filter(Boolean).join(' ').toLowerCase()
+    return searchableText.includes(normalizedOrderSearch)
+  })
+  const kitchenOrders = [...orders].sort((first, second) => {
+    const firstKey = first.slotId ? `${first.slotId.serviceDate}T${first.slotId.startTime}` : first.createdAt
+    const secondKey = second.slotId ? `${second.slotId.serviceDate}T${second.slotId.startTime}` : second.createdAt
+    return firstKey.localeCompare(secondKey) || first.createdAt.localeCompare(second.createdAt)
+  })
+
+  function handleAuthFailure(status: number) {
+    if (status === 401 || status === 403) {
+      sessionStorage.removeItem('canteenToken')
+      setToken('')
+    }
+  }
 
   async function loadItems(authToken: string) {
     setIsLoading(true)
     setMessage('')
     try {
-      const response = await fetch('/api/menu/manage', {
+      const response = await fetch(apiUrl('/api/menu/manage'), {
         headers: { Authorization: `Bearer ${authToken}` },
       })
       const result = (await response.json()) as ApiResult<{ items: MenuItem[] }>
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          sessionStorage.removeItem('canteenToken')
-          setToken('')
-        }
+        handleAuthFailure(response.status)
         throw new Error(result.message || 'Could not load menu items.')
       }
       setItems(result.items)
@@ -135,11 +172,14 @@ function App() {
     setIsLoadingSlots(true)
     setSlotMessage('')
     try {
-      const response = await fetch('/api/slots/manage', {
+      const response = await fetch(apiUrl('/api/slots/manage'), {
         headers: { Authorization: `Bearer ${authToken}` },
       })
       const result = (await response.json()) as ApiResult<{ slots: PickupSlot[] }>
-      if (!response.ok) throw new Error(result.message || 'Could not load pickup slots.')
+      if (!response.ok) {
+        handleAuthFailure(response.status)
+        throw new Error(result.message || 'Could not load pickup slots.')
+      }
       setSlots(result.slots)
     } catch (error: unknown) {
       setSlotMessage(error instanceof Error ? error.message : 'Could not reach the server.')
@@ -152,11 +192,14 @@ function App() {
     setIsLoadingOrders(true)
     setOrderMessage('')
     try {
-      const response = await fetch('/api/orders/manage', {
+      const response = await fetch(apiUrl('/api/orders/manage'), {
         headers: { Authorization: `Bearer ${authToken}` },
       })
       const result = (await response.json()) as ApiResult<{ orders: QueueOrder[] }>
-      if (!response.ok) throw new Error(result.message || 'Could not load the order queue.')
+      if (!response.ok) {
+        handleAuthFailure(response.status)
+        throw new Error(result.message || 'Could not load the order queue.')
+      }
       setOrders(result.orders)
     } catch (error: unknown) {
       setOrderMessage(error instanceof Error ? error.message : 'Could not reach the server.')
@@ -165,11 +208,62 @@ function App() {
     }
   }
 
+  async function loadCompletedOrders(authToken: string) {
+    try {
+      const response = await fetch(apiUrl('/api/orders/completed'), { headers: { Authorization: `Bearer ${authToken}` } })
+      const result = (await response.json()) as ApiResult<{ orders: QueueOrder[] }>
+      if (!response.ok) {
+        handleAuthFailure(response.status)
+        throw new Error(result.message || 'Could not load completed orders.')
+      }
+      setCompletedOrders(result.orders)
+    } catch (error: unknown) {
+      setOrderMessage(error instanceof Error ? error.message : 'Could not load completed orders.')
+    }
+  }
+
+  async function loadStats(authToken: string) {
+    try {
+      const response = await fetch(apiUrl('/api/orders/stats'), { headers: { Authorization: `Bearer ${authToken}` } })
+      const result = (await response.json()) as ApiResult<DashboardStats>
+      if (!response.ok) {
+        handleAuthFailure(response.status)
+        throw new Error(result.message || 'Could not load dashboard stats.')
+      }
+      setDashboardStats(result)
+    } catch (error: unknown) {
+      setOrderMessage(error instanceof Error ? error.message : 'Could not load dashboard stats.')
+    }
+  }
+
+  async function updateOrderStatus(order: QueueOrder, status: 'Preparing' | 'Ready') {
+    setIsSavingOrderId(order._id)
+    setOrderMessage('')
+    try {
+      const response = await fetch(apiUrl(`/api/orders/${order._id}/status`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ status }),
+      })
+      const result = (await response.json()) as ApiResult<{ message?: string }>
+      if (!response.ok) throw new Error(result.message || 'Could not update the order status.')
+      await loadOrders(token)
+      await loadStats(token)
+      setOrderMessage(`Order ${order.pickupTokenNumber ? `VB-${String(order.pickupTokenNumber).padStart(3, '0')}` : ''} moved to ${status}.`)
+    } catch (error: unknown) {
+      setOrderMessage(error instanceof Error ? error.message : 'Could not reach the server.')
+    } finally {
+      setIsSavingOrderId(null)
+    }
+  }
+
   useEffect(() => {
     if (token) {
       void loadItems(token)
       void loadSlots(token)
       void loadOrders(token)
+      void loadCompletedOrders(token)
+      void loadStats(token)
     }
   }, [token])
 
@@ -178,7 +272,7 @@ function App() {
     setIsSaving(true)
     setMessage('')
     try {
-      const response = await fetch('/api/auth/login', {
+      const response = await fetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
@@ -224,7 +318,7 @@ function App() {
       ...(form.category === 'drinks' ? { dietaryType: undefined } : {}),
     }
     try {
-      const response = await fetch(editingId ? `/api/menu/${editingId}` : '/api/menu', {
+      const response = await fetch(apiUrl(editingId ? `/api/menu/${editingId}` : '/api/menu'), {
         method: editingId ? 'PATCH' : 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -252,7 +346,7 @@ function App() {
   async function toggleAvailability(item: MenuItem) {
     setMessage('')
     try {
-      const response = await fetch(`/api/menu/${item._id}`, {
+      const response = await fetch(apiUrl(`/api/menu/${item._id}`), {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -268,12 +362,31 @@ function App() {
     }
   }
 
+  async function deleteMenuItem(item: MenuItem) {
+    if (!window.confirm(`Delete “${item.name}” from the menu?`)) return
+    setMessage('')
+    try {
+      const response = await fetch(apiUrl(`/api/menu/${item._id}`), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } })
+      const result = (await response.json()) as ApiResult<{ message?: string }>
+      if (!response.ok) throw new Error(result.message || 'Could not delete menu item.')
+      if (editingId === item._id) {
+        setEditingId(null)
+        setIsItemFormOpen(false)
+        setForm(emptyForm)
+      }
+      await loadItems(token)
+      setMessage(`${item.name} deleted.`)
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : 'Could not reach the server.')
+    }
+  }
+
   async function handleCreateSlot(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setIsSavingSlot(true)
     setSlotMessage('')
     try {
-      const response = await fetch('/api/slots', {
+      const response = await fetch(apiUrl('/api/slots'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -297,50 +410,12 @@ function App() {
     }
   }
 
-  async function toggleSlot(slot: PickupSlot) {
-    setSlotMessage('')
-    try {
-      const response = await fetch(`/api/slots/${slot._id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ isActive: !slot.isActive }),
-      })
-      const result = (await response.json()) as ApiResult<{ message?: string }>
-      if (!response.ok) throw new Error(result.message || 'Could not update pickup slot.')
-      await loadSlots(token)
-    } catch (error: unknown) {
-      setSlotMessage(error instanceof Error ? error.message : 'Could not reach the server.')
-    }
-  }
-
-  async function updateOrderStatus(order: QueueOrder, status: 'Preparing' | 'Ready') {
-    setIsSavingOrderId(order._id)
-    setOrderMessage('')
-    try {
-      const response = await fetch(`/api/orders/${order._id}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ status }),
-      })
-      const result = (await response.json()) as ApiResult<{ message?: string }>
-      if (!response.ok) throw new Error(result.message || 'Could not update the order.')
-      await loadOrders(token)
-    } catch (error: unknown) {
-      setOrderMessage(error instanceof Error ? error.message : 'Could not reach the server.')
-    } finally {
-      setIsSavingOrderId(null)
-    }
-  }
-
   async function verifyPickup(event: FormEvent<HTMLFormElement>, order: QueueOrder) {
     event.preventDefault()
     setIsSavingOrderId(order._id)
     setOrderMessage('')
     try {
-      const response = await fetch(`/api/orders/${order._id}/verify-pickup`, {
+      const response = await fetch(apiUrl(`/api/orders/${order._id}/verify-pickup`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ otp: pickupOtps[order._id] ?? '' }),
@@ -349,6 +424,8 @@ function App() {
       if (!response.ok) throw new Error(result.message || 'Could not verify the pickup OTP.')
       setPickupOtps((current) => ({ ...current, [order._id]: '' }))
       await loadOrders(token)
+      await loadCompletedOrders(token)
+      await loadStats(token)
       setOrderMessage(`Token VB-${String(order.pickupTokenNumber ?? 0).padStart(3, '0')} collected successfully.`)
     } catch (error: unknown) {
       setOrderMessage(error instanceof Error ? error.message : 'Could not reach the server.')
@@ -374,7 +451,7 @@ function App() {
     return (
       <main className="login-page">
         <section className="login-card">
-          <div className="brand-mark">SC</div>
+          <img src={collegeLogo} alt="Vignana Bharathi Institute of Technology logo" className="brand-logo login-brand-logo" />
           <p className="eyebrow">CANTEEN OWNER</p>
           <h1>Welcome back</h1>
           <p className="muted">Sign in to manage today’s menu and availability.</p>
@@ -394,7 +471,7 @@ function App() {
   return (
     <main className="admin-page">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Smart Canteen owner home"><span className="brand-mark small">SC</span><span><strong>Smart Canteen</strong><small>Owner workspace</small></span></a>
+        <a className="brand" href="/" aria-label="Vignana Bharathi Institute of Technology canteen owner home"><img src={collegeLogo} alt="Vignana Bharathi Institute of Technology logo" className="brand-logo" /><span><strong>Vignana Bharathi Institute of Technology</strong><small>Campus Canteen · Owner workspace</small></span></a>
         <button type="button" className="signout-button" onClick={signOut}>Sign out</button>
       </header>
 
@@ -403,10 +480,23 @@ function App() {
         <div className="item-total"><strong>{items.length}</strong><span>menu items</span></div>
       </section>
 
+      <section className="stats-grid" aria-label="Today’s canteen summary">
+        <article className="stat-card"><span>Today’s orders</span><strong>{dashboardStats.totalOrders}</strong><small>Paid and collected</small></article>
+        <article className="stat-card"><span>Items sold</span><strong>{dashboardStats.itemsSold}</strong><small>Across today’s orders</small></article>
+        <article className="stat-card"><span>Collected</span><strong>{dashboardStats.collectedOrders}</strong><small>Completed pickups</small></article>
+        <article className="stat-card"><span>Revenue</span><strong>₹{(dashboardStats.revenuePaisa / 100).toFixed(2)}</strong><small>Today’s paid orders</small></article>
+      </section>
+
       <div className="workspace-grid">
-        <section className={`panel editor-panel ${isItemFormOpen ? 'editor-panel-open' : ''}`}>
+        <div className={editingId ? 'edit-modal-backdrop' : 'editor-panel-container'}>
+        <section
+          className={`panel editor-panel ${isItemFormOpen ? 'editor-panel-open' : ''}`}
+          role={editingId ? 'dialog' : undefined}
+          aria-modal={editingId ? true : undefined}
+          aria-labelledby={editingId ? 'menu-editor-title' : undefined}
+        >
           <div className="panel-heading">
-            <div><p className="eyebrow">{editingId ? 'UPDATE ITEM' : 'MENU ITEMS'}</p><h2>{editingId ? 'Edit menu item' : 'Add to menu'}</h2></div>
+            <div><p className="eyebrow">{editingId ? 'UPDATE ITEM' : 'MENU ITEMS'}</p><h2 id={editingId ? 'menu-editor-title' : undefined}>{editingId ? 'Edit menu item' : 'Add to menu'}</h2></div>
             <button
               type="button"
               className="primary-button item-form-toggle"
@@ -424,7 +514,7 @@ function App() {
           </div>
           {isItemFormOpen && <form id="menu-item-form" className="item-form" onSubmit={handleSave}>
             <label htmlFor="item-name">Item name</label>
-            <input id="item-name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} minLength={2} maxLength={100} required />
+            <input id="item-name" autoFocus={Boolean(editingId)} value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} minLength={2} maxLength={100} required />
             <label htmlFor="item-description">Description <span className="optional">(optional)</span></label>
             <textarea id="item-description" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} maxLength={300} rows={3} placeholder="Add a short description" />
             <div className="form-row">
@@ -449,20 +539,21 @@ function App() {
           </form>}
           {message && <p className="notice" role="status">{message}</p>}
         </section>
+        </div>
 
         <section className="panel menu-panel">
-          <div className="panel-heading"><div><p className="eyebrow">MENU CATALOG</p><h2>Menu items</h2></div><span className="live-pill">Shared live</span></div>
-          {isLoading ? <p className="empty-message" role="status">Loading menu…</p> : items.length === 0 ? <p className="empty-message">No menu items yet. Add the first item using the form.</p> : (
+          <div className="panel-heading"><div><p className="eyebrow">MENU CATALOG</p><h2>Menu items</h2></div><div className="panel-heading-actions"><span className="live-pill">Shared live</span><button type="button" className="quiet-button" onClick={() => setIsMenuCatalogOpen((open) => !open)} aria-expanded={isMenuCatalogOpen}>{isMenuCatalogOpen ? 'Minimize' : 'Show menu'}</button></div></div>
+          {isMenuCatalogOpen && (isLoading ? <p className="empty-message" role="status">Loading menu…</p> : items.length === 0 ? <p className="empty-message">No menu items yet. Add the first item using the form.</p> : (
             <div className="menu-list">
               {items.map((item) => (
                 <article className={`menu-row ${item.isAvailable ? '' : 'unavailable'}`} key={item._id}>
-                  <div className="item-initial">{item.name.slice(0, 1).toUpperCase()}</div>
+                  {item.imageUrl ? <img className="item-thumbnail" src={item.imageUrl} alt="" /> : <div className="item-initial">{item.name.slice(0, 1).toUpperCase()}</div>}
                   <div className="item-copy"><div className="item-title"><h3>{item.name}</h3><strong>₹{item.price}</strong></div><p>{categories.find((category) => category.id === item.category)?.label}{item.dietaryType && <> <span>·</span> {item.dietaryType}</>}</p>{item.description && <p className="item-description">{item.description}</p>}<small className={item.stockQuantity > 0 ? 'availability on' : 'availability'}>{item.stockQuantity > 0 ? `${item.stockQuantity} in stock` : 'Out of stock'} · {item.isAvailable ? 'Available to students' : 'Hidden from student menu'}</small></div>
-                  <div className="item-actions"><button type="button" className="edit-button" onClick={() => beginEdit(item)}>Edit</button><button type="button" className="availability-button" onClick={() => void toggleAvailability(item)}>{item.isAvailable ? 'Hide' : 'Show'}</button></div>
+                  <div className="item-actions"><button type="button" className="edit-button" onClick={() => beginEdit(item)}>Edit</button><button type="button" className="availability-button" onClick={() => void toggleAvailability(item)}>{item.isAvailable ? 'Hide' : 'Show'}</button><button type="button" className="delete-button" onClick={() => void deleteMenuItem(item)}>Delete</button></div>
                 </article>
               ))}
             </div>
-          )}
+          ))}
         </section>
       </div>
 
@@ -481,29 +572,55 @@ function App() {
             <input id="slot-capacity" type="number" min="1" max="10" step="1" value={slotForm.capacity} onChange={(event) => setSlotForm({ ...slotForm, capacity: event.target.value })} required />
             <button className="primary-button" disabled={isSavingSlot}>{isSavingSlot ? 'Adding slot…' : 'Add pickup slot'}</button>
           </form>
-          <div className="slot-list">
-            {isLoadingSlots ? <p className="empty-message" role="status">Loading pickup slots…</p> : slots.length === 0 ? <p className="empty-message">No pickup slots yet. Add a date and time window.</p> : slots.map((slot) => (
-              <article className={`slot-row ${slot.isActive ? '' : 'slot-inactive'}`} key={slot._id}>
-                <div className="slot-time"><strong>{slot.serviceDate}</strong><span>{slot.startTime}–{slot.endTime}</span></div>
-                <div className="slot-capacity"><strong>{slot.reservedCount} / {slot.capacity} total orders</strong><small>Counter 1: {slot.counterReservedCounts?.[0] ?? 0}/{slot.counterCapacity} · Counter 2: {slot.counterReservedCounts?.[1] ?? 0}/{slot.counterCapacity} · Counter 3: {slot.counterReservedCounts?.[2] ?? 0}/{slot.counterCapacity}</small></div>
-                <button type="button" className="availability-button" onClick={() => void toggleSlot(slot)}>{slot.isActive ? 'Close' : 'Open'}</button>
-              </article>
-            ))}
-          </div>
         </div>
         {slotMessage && <p className="notice" role="status">{slotMessage}</p>}
       </section>
 
+      <section className="panel kitchen-panel">
+        <div className="panel-heading">
+          <div><p className="eyebrow">KITCHEN PREPARATION QUEUE</p><h2>Prepare orders in this sequence</h2></div>
+          <div className="panel-heading-actions"><span className="live-pill">Pickup time order</span><button type="button" className="quiet-button" onClick={() => setIsKitchenQueueOpen((open) => !open)} aria-expanded={isKitchenQueueOpen}>{isKitchenQueueOpen ? 'Minimize' : 'Show queue'}</button></div>
+        </div>
+        {isKitchenQueueOpen && <>
+          <p className="muted orders-intro">Use this list to prepare and arrange every active order before students reach the pickup counter.</p>
+          {isLoadingOrders ? <p className="empty-message" role="status">Loading kitchen queue…</p> : kitchenOrders.length === 0 ? <p className="empty-message">No active orders to prepare.</p> : (
+            <div className="kitchen-queue">
+              {kitchenOrders.map((order, index) => (
+                <article className="kitchen-order" key={order._id}>
+                  <div className="kitchen-sequence">{index + 1}</div>
+                  <div className="kitchen-order-main">
+                    <div className="kitchen-order-heading"><div><p className="queue-token">{order.pickupTokenNumber ? `VB-${String(order.pickupTokenNumber).padStart(3, '0')}` : 'Token pending'}</p><h3>{order.studentId?.name ?? 'Student'}</h3></div><span className={`queue-status status-${order.status.toLowerCase()}`}>{order.status}</span></div>
+                    <p className="kitchen-items">{order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}</p>
+                    <div className="kitchen-meta"><span><strong>Pickup</strong>{order.slotId ? `${order.slotId.serviceDate} · ${order.slotId.startTime}–${order.slotId.endTime}` : 'Slot unavailable'}</span><span><strong>Counter</strong>{order.pickupCounterNumber ? `Counter ${order.pickupCounterNumber}` : 'Not assigned'}</span><span><strong>Order ID</strong>{order._id.slice(-8)}</span></div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </>}
+      </section>
+
       <section className="panel orders-panel">
         <div className="panel-heading">
-          <div><p className="eyebrow">LIVE PICKUP QUEUE</p><h2>Orders and pickup verification</h2></div>
-          <button type="button" className="quiet-button" onClick={() => void loadOrders(token)} disabled={isLoadingOrders}>{isLoadingOrders ? 'Refreshing…' : 'Refresh queue'}</button>
+          <div><p className="eyebrow">ORDER MANAGEMENT</p><h2>Orders and pickup verification</h2></div>
+          <div className="panel-heading-actions"><button type="button" className="quiet-button" onClick={() => setIsOrderManagementOpen((open) => !open)} aria-expanded={isOrderManagementOpen}>{isOrderManagementOpen ? 'Minimize' : 'Show orders'}</button><button type="button" className="quiet-button" onClick={() => void loadOrders(token)} disabled={isLoadingOrders}>{isLoadingOrders ? 'Refreshing…' : 'Refresh queue'}</button></div>
         </div>
-        <p className="muted orders-intro">Move each paid order through preparation. Verify its one-time OTP when it is ready to collect.</p>
-        {isLoadingOrders ? <p className="empty-message" role="status">Loading orders…</p> : orders.length === 0 ? <p className="empty-message">No paid orders in the queue yet.</p> : (
-          <div className="order-queue">
-            {orders.map((order) => (
-              <article className="queue-order" key={order._id}>
+        {isOrderManagementOpen && <>
+          <p className="muted orders-intro">Filter the live queue by counter and open any order for complete pickup and payment details.</p>
+          <div className="counter-tabs" role="group" aria-label="Filter orders by pickup counter">
+            {[1, 2, 3].map((counterNumber) => {
+              const activeCount = orders.filter((order) => order.pickupCounterNumber === counterNumber && order.status !== 'Collected').length
+              return <button key={counterNumber} type="button" className={`counter-tab ${selectedCounter === counterNumber ? 'counter-tab-active' : ''}`} aria-pressed={selectedCounter === counterNumber} onClick={() => setSelectedCounter(counterNumber)}><span>Counter {counterNumber}</span><small>{activeCount} {activeCount === 1 ? 'order' : 'orders'}</small></button>
+            })}
+          </div>
+          <div className="order-search-row">
+            <label htmlFor="counter-order-search">Search Counter {selectedCounter} orders</label>
+            <input id="counter-order-search" type="search" value={orderSearch} onChange={(event) => setOrderSearch(event.target.value)} placeholder="Search by name, email, token, or order ID" />
+          </div>
+          {isLoadingOrders ? <p className="empty-message" role="status">Loading orders…</p> : counterOrders.length === 0 ? <p className="empty-message">No orders assigned to Counter {selectedCounter} yet.</p> : visibleCounterOrders.length === 0 ? <p className="empty-message">No matching orders found.</p> : (
+            <div className="order-queue">
+              {visibleCounterOrders.map((order) => (
+                <article className="queue-order" key={order._id}>
                 <div className="queue-order-heading">
                   <div>
                     <p className="queue-token">{order.pickupTokenNumber ? `VB-${String(order.pickupTokenNumber).padStart(3, '0')}` : 'Token pending'}</p>
@@ -512,26 +629,68 @@ function App() {
                   </div>
                   <span className={`queue-status status-${order.status.toLowerCase()}`}>{order.status}</span>
                 </div>
+                <button type="button" className="queue-details-button" onClick={() => setSelectedOrder(order)}>View full order details</button>
                 <p className="queue-items">{order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}</p>
                 <div className="queue-details">
                   <span><strong>Pickup</strong>{order.slotId ? `${order.slotId.serviceDate} · ${order.slotId.startTime}–${order.slotId.endTime}` : 'Slot unavailable'}</span>
                   <span><strong>Counter</strong>{order.pickupCounterNumber ? `Counter ${order.pickupCounterNumber}` : 'Not assigned'}</span>
                   <span><strong>Total</strong>₹{(order.totalAmountPaisa / 100).toFixed(2)}</span>
                 </div>
-                {order.status === 'Paid' && <button type="button" className="primary-button queue-action" disabled={isSavingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Preparing')}>{isSavingOrderId === order._id ? 'Updating…' : 'Start preparing'}</button>}
-                {order.status === 'Preparing' && <button type="button" className="primary-button queue-action" disabled={isSavingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Ready')}>{isSavingOrderId === order._id ? 'Updating…' : 'Mark ready'}</button>}
-                {order.status === 'Ready' && <form className="pickup-verify-form" onSubmit={(event) => void verifyPickup(event, order)}>
+                <div className="order-status-actions">
+                  {order.status === 'Paid' && <button type="button" className="quiet-button" disabled={isSavingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Preparing')}>Start preparing</button>}
+                  {order.status === 'Preparing' && <button type="button" className="quiet-button" disabled={isSavingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Ready')}>Mark ready</button>}
+                </div>
+                {order.status !== 'Collected' && <form className="pickup-verify-form" onSubmit={(event) => void verifyPickup(event, order)}>
                   <label htmlFor={`pickup-otp-${order._id}`}>Student pickup OTP</label>
                   <input id={`pickup-otp-${order._id}`} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} placeholder="Six-digit OTP" value={pickupOtps[order._id] ?? ''} onChange={(event) => setPickupOtps((current) => ({ ...current, [order._id]: event.target.value.replace(/\D/g, '').slice(0, 6) }))} required />
-                  <button type="submit" className="primary-button" disabled={isSavingOrderId === order._id || (pickupOtps[order._id] ?? '').length !== 6}>{isSavingOrderId === order._id ? 'Verifying…' : 'Verify and collect'}</button>
+                  <button type="submit" className="primary-button" disabled={isSavingOrderId === order._id || (pickupOtps[order._id] ?? '').length !== 6}>{isSavingOrderId === order._id ? 'Verifying…' : 'Verify OTP & mark completed'}</button>
                 </form>}
                 {order.status === 'Collected' && <p className="collected-note">Pickup OTP accepted. Order collected.</p>}
+                </article>
+              ))}
+            </div>
+          )}
+          {orderMessage && <p className="notice" role="status">{orderMessage}</p>}
+        </>}
+      </section>
+      <section className="panel completed-orders-panel">
+        <div className="panel-heading">
+          <div><p className="eyebrow">COMPLETED ORDERS</p><h2>Delivered and collected orders</h2></div>
+          <div className="panel-heading-actions"><span className="live-pill">{completedOrders.length} completed</span><button type="button" className="quiet-button" onClick={() => setIsCompletedOrdersOpen((open) => !open)} aria-expanded={isCompletedOrdersOpen}>{isCompletedOrdersOpen ? 'Minimize' : 'Show orders'}</button></div>
+        </div>
+        {isCompletedOrdersOpen && (completedOrders.length === 0 ? <p className="empty-message">No collected orders yet.</p> : (
+          <div className="order-queue">
+            {completedOrders.map((order) => (
+              <article className="queue-order completed-order" key={order._id}>
+                <div className="queue-order-heading"><div><p className="queue-token">{order.pickupTokenNumber ? `VB-${String(order.pickupTokenNumber).padStart(3, '0')}` : 'Order'}</p><h3>{order.studentId?.name ?? 'Student'}</h3><small>{order.studentId?.email ?? 'Student account unavailable'}</small></div><span className="queue-status status-collected">Collected</span></div>
+                <button type="button" className="queue-details-button" onClick={() => setSelectedOrder(order)}>View full order details</button>
+                <p className="queue-items">{order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}</p>
+                <div className="queue-details"><span><strong>Collected at</strong>{order.pickupOtpUsedAt ? new Date(order.pickupOtpUsedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : 'Not recorded'}</span><span><strong>Counter</strong>{order.pickupCounterNumber ? `Counter ${order.pickupCounterNumber}` : 'Not assigned'}</span><span><strong>Total</strong>₹{(order.totalAmountPaisa / 100).toFixed(2)}</span></div>
               </article>
             ))}
           </div>
-        )}
-        {orderMessage && <p className="notice" role="status">{orderMessage}</p>}
+        ))}
       </section>
+      {selectedOrder && <div className="order-detail-backdrop" role="presentation" onMouseDown={() => setSelectedOrder(null)}>
+        <section className="admin-order-modal" role="dialog" aria-modal="true" aria-labelledby="admin-order-title" onMouseDown={(event) => event.stopPropagation()}>
+          <button type="button" className="modal-close-button" onClick={() => setSelectedOrder(null)} aria-label="Close order details">×</button>
+          <p className="eyebrow">ORDER DETAILS</p>
+          <h2 id="admin-order-title">{selectedOrder.pickupTokenNumber ? `VB-${String(selectedOrder.pickupTokenNumber).padStart(3, '0')}` : 'Order'}</h2>
+          <div className="admin-order-info-grid">
+            <span><small>Order ID</small><strong>{selectedOrder._id}</strong></span>
+            <span><small>Placed</small><strong>{new Date(selectedOrder.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}</strong></span>
+            <span><small>Student</small><strong>{selectedOrder.studentId?.name ?? 'Unavailable'}</strong></span>
+            <span><small>Email</small><strong>{selectedOrder.studentId?.email ?? 'Unavailable'}</strong></span>
+            <span><small>Pickup slot</small><strong>{selectedOrder.slotId ? `${selectedOrder.slotId.serviceDate} · ${selectedOrder.slotId.startTime}–${selectedOrder.slotId.endTime}` : 'Unavailable'}</strong></span>
+            <span><small>Counter</small><strong>{selectedOrder.pickupCounterNumber ? `Counter ${selectedOrder.pickupCounterNumber}` : 'Not assigned'}</strong></span>
+            <span><small>Order status</small><strong>{selectedOrder.status}</strong></span>
+            <span><small>Payment</small><strong>{selectedOrder.paymentStatus}</strong></span>
+          </div>
+          <div className="admin-order-items">{selectedOrder.items.map((item) => <div key={`${selectedOrder._id}-${item.name}`}><span>{item.name} × {item.quantity}</span></div>)}</div>
+          <div className="admin-order-total"><span>Total paid</span><strong>₹{(selectedOrder.totalAmountPaisa / 100).toFixed(2)}</strong></div>
+          <button type="button" className="primary-button" onClick={() => setSelectedOrder(null)}>Close</button>
+        </section>
+      </div>}
       <footer className="page-footer">Changes to availability appear in the student menu right away.</footer>
     </main>
   )

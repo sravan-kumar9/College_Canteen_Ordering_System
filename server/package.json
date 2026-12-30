@@ -5,7 +5,9 @@
   "type": "commonjs",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
-    "owner:create": "node --env-file-if-exists=.env src/scripts/createCanteenOwner.js"
+    "owner:create": "node --env-file-if-exists=.env src/scripts/createCanteenOwner.js",
+    "orders:cleanup": "node --env-file-if-exists=.env src/scripts/cleanupPendingOrders.js",
+    "test": "node test/orders.test.js"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",

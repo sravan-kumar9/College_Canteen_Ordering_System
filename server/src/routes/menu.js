@@ -12,7 +12,13 @@ const menuItemFields = z.object({
   stockQuantity: z.number().int().min(0),
   category: z.enum(["tiffins", "lunch", "puffs-snacks", "drinks"]),
   dietaryType: z.enum(["Veg", "Egg", "Non-Veg"]).optional(),
-  imageUrl: z.string().trim().url().optional().or(z.literal("")),
+  imageUrl: z
+    .string()
+    .trim()
+    .url()
+    .refine((value) => /^https?:\/\//i.test(value), "Image URL must start with http:// or https://")
+    .optional()
+    .or(z.literal("")),
   isAvailable: z.boolean().default(true),
 });
 const menuItemSchema = menuItemFields.superRefine((item, context) => {
@@ -84,13 +90,35 @@ router.patch("/:id", requireCanteen, async (request, response) => {
     }
 
     item.set(result.data);
-    if (item.category === "drinks") item.dietaryType = undefined;
+    if (item.category === "drinks") {
+      item.dietaryType = undefined;
+    } else if (!item.dietaryType) {
+      return response.status(400).json({
+        message: "Choose a dietary type",
+        errors: { dietaryType: ["Choose a dietary type"] },
+      });
+    }
     await item.save();
 
     return response.json({ item });
   } catch (error) {
     console.error("Updating menu item failed:", error);
     return response.status(500).json({ message: "Could not update menu item" });
+  }
+});
+
+router.delete("/:id", requireCanteen, async (request, response) => {
+  if (!mongoose.isValidObjectId(request.params.id)) {
+    return response.status(400).json({ message: "Menu item id is invalid" });
+  }
+
+  try {
+    const item = await MenuItem.findByIdAndDelete(request.params.id);
+    if (!item) return response.status(404).json({ message: "Menu item was not found" });
+    return response.json({ message: "Menu item deleted" });
+  } catch (error) {
+    console.error("Deleting menu item failed:", error);
+    return response.status(500).json({ message: "Could not delete menu item" });
   }
 });
 

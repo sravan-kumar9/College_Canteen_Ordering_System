@@ -20,6 +20,7 @@ class CheckoutError extends Error {
 }
 
 const checkoutSchema = z.object({
+  pickupWindow: z.enum(["lunch", "snacks"]),
   items: z.array(z.object({
     menuItemId: z.string().regex(/^[0-9a-fA-F]{24}$/),
     quantity: z.number().int().min(1).max(20),
@@ -68,6 +69,14 @@ function getCurrentTimeInIndia() {
   }).format(new Date());
 }
 
+function getTodayIndiaBounds() {
+  const today = getTodayInIndia();
+  const start = new Date(`${today}T00:00:00+05:30`);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { start, end };
+}
+
 function createSignature(orderId, paymentId, secret) {
   return crypto.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
 }
@@ -79,7 +88,7 @@ function signaturesMatch(expectedSignature, suppliedSignature) {
 }
 
 function hashPickupOtp(otp) {
-  return crypto.createHmac("sha256", process.env.JWT_SECRET).update(otp).digest("hex");
+  return crypto.createHmac("sha256", process.env.OTP_SECRET || process.env.JWT_SECRET).update(otp).digest("hex");
 }
 
 async function cancelPendingOrder(orderId, studentId) {
@@ -115,7 +124,7 @@ async function cancelPendingOrder(orderId, studentId) {
   }
 }
 
-async function reserveOrder(studentId, requestedItems) {
+async function reserveOrder(studentId, requestedItems, requestedPickupWindow) {
   const session = await mongoose.startSession();
   let order;
 
@@ -159,9 +168,13 @@ async function reserveOrder(studentId, requestedItems) {
         {
           isFiveMinuteSlot: true,
           isActive: true,
-          $or: [
-            { serviceDate: { $gt: getTodayInIndia() } },
-            { serviceDate: getTodayInIndia(), startTime: { $gt: getCurrentTimeInIndia() } },
+          startTime: { $gte: requestedPickupWindow === "lunch" ? "12:20" : "15:20" },
+          endTime: { $lte: requestedPickupWindow === "lunch" ? "14:00" : "16:30" },
+          $and: [
+            { $or: [
+              { serviceDate: { $gt: getTodayInIndia() } },
+              { serviceDate: getTodayInIndia(), startTime: { $gt: getCurrentTimeInIndia() } },
+            ] },
           ],
           $expr: {
             $and: [
@@ -224,18 +237,191 @@ function transactionUnavailable(error) {
     error.message.includes("Transaction numbers are only allowed");
 }
 
-router.get("/manage", requireCanteen, async (_request, response) => {
+function nextOrderStatus(currentStatus) {
+  return currentStatus === "Paid" ? "Preparing" : currentStatus === "Preparing" ? "Ready" : null;
+}
+
+async function completeCapturedOrder(orderId, studentId, paymentId) {
+  const pickupOtp = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+  let pickupTokenNumber;
+  const session = await mongoose.startSession();
   try {
-    const orders = await Order.find({ status: { $in: ["Paid", "Preparing", "Ready", "Collected"] } })
+    await session.withTransaction(async () => {
+      const currentOrder = await Order.findOne({ _id: orderId, studentId }).session(session);
+      if (!currentOrder) throw new CheckoutError("Order was not found", 404);
+      if (currentOrder.status === "Paid" && currentOrder.razorpayPaymentId === paymentId) return;
+      if (currentOrder.status !== "Pending") throw new CheckoutError("Order is no longer pending", 409);
+
+      const pickupTokenDate = getTodayInIndia();
+      const tokenCounter = await PickupTokenCounter.findOneAndUpdate(
+        { serviceDate: pickupTokenDate },
+        { $inc: { sequence: 1 } },
+        { new: true, upsert: true, setDefaultsOnInsert: true, session },
+      );
+      pickupTokenNumber = tokenCounter.sequence;
+
+      currentOrder.status = "Paid";
+      currentOrder.paymentStatus = "captured";
+      currentOrder.razorpayPaymentId = paymentId;
+      currentOrder.pickupTokenNumber = pickupTokenNumber;
+      currentOrder.pickupTokenDate = pickupTokenDate;
+      currentOrder.pickupOtpHash = hashPickupOtp(pickupOtp);
+      currentOrder.pickupOtpUsedAt = undefined;
+      await currentOrder.save({ session });
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  return {
+    confirmedInThisRequest: Boolean(pickupTokenNumber),
+    pickupTokenNumber,
+    pickupOtp,
+  };
+}
+
+async function cleanupStalePendingOrders() {
+  const ttlMinutes = Math.max(5, Number(process.env.PENDING_ORDER_TTL_MINUTES || 15));
+  const cutoff = new Date(Date.now() - ttlMinutes * 60_000);
+  const staleOrders = await Order.find({
+    status: "Pending",
+    paymentStatus: "pending",
+    createdAt: { $lt: cutoff },
+  }).select("_id studentId");
+
+  let cancelledCount = 0;
+  for (const order of staleOrders) {
+    try {
+      await cancelPendingOrder(order._id, order.studentId);
+      cancelledCount += 1;
+    } catch (error) {
+      console.error(`Could not cancel stale order ${order._id}:`, error.message);
+    }
+  }
+  return cancelledCount;
+}
+
+router.post("/webhooks/razorpay", async (request, response) => {
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const signature = request.get("X-Razorpay-Signature");
+  if (!webhookSecret) {
+    return response.status(503).json({ message: "Razorpay webhook secret is not configured" });
+  }
+  if (!signature || !request.rawBody) {
+    return response.status(400).json({ message: "Razorpay webhook signature is required" });
+  }
+
+  const expectedSignature = crypto.createHmac("sha256", webhookSecret).update(request.rawBody).digest("hex");
+  if (!signaturesMatch(expectedSignature, signature)) {
+    return response.status(400).json({ message: "Razorpay webhook signature is invalid" });
+  }
+
+  try {
+    const payload = JSON.parse(request.rawBody.toString("utf8"));
+    if (payload.event !== "payment.captured" && payload.event !== "order.paid") {
+      return response.json({ received: true, ignored: true });
+    }
+
+    const paymentEntity = payload.payload?.payment?.entity;
+    const orderEntity = payload.payload?.order?.entity;
+    const paymentId = paymentEntity?.id;
+    const razorpayOrderId = paymentEntity?.order_id || orderEntity?.id;
+    const amount = paymentEntity?.amount || orderEntity?.amount;
+    const currency = paymentEntity?.currency || orderEntity?.currency;
+    if (!paymentId || !razorpayOrderId) {
+      return response.status(400).json({ message: "Razorpay webhook payload is incomplete" });
+    }
+
+    const order = await Order.findOne({ razorpayOrderId, status: "Pending" });
+    if (!order) return response.json({ received: true, ignored: true });
+    if (amount !== order.totalAmountPaisa || currency !== "INR") {
+      return response.status(409).json({ message: "Razorpay webhook amount does not match the order" });
+    }
+
+    await Order.updateOne(
+      { _id: order._id, status: "Pending" },
+      { $set: { razorpayPaymentId: paymentId, paymentStatus: "captured" } },
+    );
+    return response.json({ received: true });
+  } catch (error) {
+    console.error("Processing Razorpay webhook failed:", error);
+    return response.status(400).json({ message: "Could not process the Razorpay webhook" });
+  }
+});
+
+router.get("/mine", requireAuth, async (_request, response) => {
+  try {
+    const orders = await Order.find({
+      studentId: response.locals.userId,
+      status: { $in: ["Pending", "Paid", "Preparing", "Ready", "Collected"] },
+    })
       .sort({ createdAt: -1 })
       .limit(100)
-      .select("items totalAmountPaisa status pickupTokenNumber pickupTokenDate pickupCounterNumber createdAt")
+      .select("items totalAmountPaisa status paymentStatus pickupTokenNumber pickupTokenDate pickupCounterNumber pickupOtpUsedAt createdAt")
+      .populate("slotId", "serviceDate startTime endTime");
+    return response.json({ orders });
+  } catch (error) {
+    console.error("Loading student orders failed:", error);
+    return response.status(500).json({ message: "Could not load your orders" });
+  }
+});
+
+router.get("/manage", requireCanteen, async (_request, response) => {
+  try {
+    const currentAndFutureSlotIds = await Slot.find({ serviceDate: { $gte: getTodayInIndia() } }).distinct("_id");
+    const orders = await Order.find({
+      status: { $in: ["Paid", "Preparing", "Ready"] },
+      slotId: { $in: currentAndFutureSlotIds },
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .select("items totalAmountPaisa status paymentStatus pickupTokenNumber pickupTokenDate pickupCounterNumber createdAt")
       .populate("studentId", "name email")
       .populate("slotId", "serviceDate startTime endTime");
     return response.json({ orders });
   } catch (error) {
     console.error("Loading the order queue failed:", error);
     return response.status(500).json({ message: "Could not load the order queue" });
+  }
+});
+
+router.get("/completed", requireCanteen, async (_request, response) => {
+  try {
+    const orders = await Order.find({ status: "Collected" })
+      .sort({ pickupOtpUsedAt: -1, createdAt: -1 })
+      .limit(100)
+      .select("items totalAmountPaisa status paymentStatus pickupTokenNumber pickupTokenDate pickupCounterNumber pickupOtpUsedAt createdAt")
+      .populate("studentId", "name email")
+      .populate("slotId", "serviceDate startTime endTime");
+    return response.json({ orders });
+  } catch (error) {
+    console.error("Loading completed orders failed:", error);
+    return response.status(500).json({ message: "Could not load completed orders" });
+  }
+});
+
+router.get("/stats", requireCanteen, async (_request, response) => {
+  try {
+    const { start, end } = getTodayIndiaBounds();
+    const [stats] = await Order.aggregate([
+      { $match: { createdAt: { $gte: start, $lt: end }, status: { $in: ["Paid", "Preparing", "Ready", "Collected"] } } },
+      { $group: {
+        _id: null,
+        totalOrders: { $sum: 1 },
+        collectedOrders: { $sum: { $cond: [{ $eq: ["$status", "Collected"] }, 1, 0] } },
+        itemsSold: { $sum: { $sum: "$items.quantity" } },
+        revenuePaisa: { $sum: "$totalAmountPaisa" },
+      } },
+    ]);
+    return response.json({
+      totalOrders: stats?.totalOrders ?? 0,
+      collectedOrders: stats?.collectedOrders ?? 0,
+      itemsSold: stats?.itemsSold ?? 0,
+      revenuePaisa: stats?.revenuePaisa ?? 0,
+    });
+  } catch (error) {
+    console.error("Loading order stats failed:", error);
+    return response.status(500).json({ message: "Could not load dashboard stats" });
   }
 });
 
@@ -255,7 +441,7 @@ router.patch("/:orderId/status", requireCanteen, async (request, response) => {
     if (order.status === result.data.status) return response.json({ order });
 
     const currentStatus = order.status;
-    const allowedNextStatus = currentStatus === "Paid" ? "Preparing" : currentStatus === "Preparing" ? "Ready" : null;
+    const allowedNextStatus = nextOrderStatus(currentStatus);
     if (allowedNextStatus !== result.data.status) {
       return response.status(409).json({ message: "Orders must move from Paid to Preparing, then to Ready" });
     }
@@ -286,17 +472,17 @@ router.post("/:orderId/verify-pickup", requireCanteen, async (request, response)
   try {
     const candidate = await Order.findOne({
       _id: request.params.orderId,
-      status: "Ready",
+      status: { $in: ["Paid", "Preparing", "Ready"] },
       pickupOtpUsedAt: null,
     }).select("+pickupOtpHash");
     if (!candidate?.pickupOtpHash || !signaturesMatch(candidate.pickupOtpHash, hashPickupOtp(result.data.otp))) {
-      return response.status(409).json({ message: "OTP is incorrect, already used, or the order is not ready" });
+      return response.status(409).json({ message: "OTP is incorrect, already used, or the order cannot be collected" });
     }
 
     const collectedOrder = await Order.findOneAndUpdate(
       {
         _id: candidate._id,
-        status: "Ready",
+        status: { $in: ["Paid", "Preparing", "Ready"] },
         pickupOtpHash: candidate.pickupOtpHash,
         pickupOtpUsedAt: null,
       },
@@ -327,7 +513,7 @@ router.post("/checkout", requireAuth, async (request, response) => {
 
   let order;
   try {
-    order = await reserveOrder(response.locals.userId, result.data.items);
+    order = await reserveOrder(response.locals.userId, result.data.items, result.data.pickupWindow);
     const razorpayOrder = await payment.client.orders.create({
       amount: order.totalAmountPaisa,
       currency: "INR",
@@ -496,4 +682,63 @@ router.post("/:orderId/cancel", requireAuth, async (request, response) => {
   }
 });
 
+router.post("/:orderId/reconcile-payment", requireAuth, async (request, response) => {
+  if (!mongoose.isValidObjectId(request.params.orderId)) {
+    return response.status(400).json({ message: "Order id is invalid" });
+  }
+
+  const payment = getRazorpay();
+  if (!payment) {
+    return response.status(503).json({ message: "Razorpay test keys are not configured on the server" });
+  }
+
+  try {
+    const order = await Order.findOne({ _id: request.params.orderId, studentId: response.locals.userId });
+    if (!order) return response.status(404).json({ message: "Order was not found" });
+    if (order.status === "Paid" || order.status === "Preparing" || order.status === "Ready" || order.status === "Collected") {
+      return response.status(409).json({ message: "This order has already been confirmed" });
+    }
+    if (order.paymentStatus !== "captured" || !order.razorpayPaymentId) {
+      return response.status(409).json({ message: "No captured payment is waiting to be reconciled" });
+    }
+
+    const razorpayPayment = await payment.client.payments.fetch(order.razorpayPaymentId);
+    if (
+      razorpayPayment.order_id !== order.razorpayOrderId ||
+      razorpayPayment.amount !== order.totalAmountPaisa ||
+      razorpayPayment.currency !== "INR" ||
+      razorpayPayment.status !== "captured"
+    ) {
+      return response.status(409).json({ message: "The captured payment does not match this order" });
+    }
+
+    const confirmation = await completeCapturedOrder(order._id, response.locals.userId, order.razorpayPaymentId);
+    const slot = await Slot.findById(order.slotId).select("serviceDate startTime endTime");
+    if (!confirmation.confirmedInThisRequest) {
+      return response.status(409).json({ message: "This order was already confirmed. Please refresh your orders." });
+    }
+    return response.json({
+      status: "Paid",
+      pickupToken: `VB-${String(confirmation.pickupTokenNumber).padStart(3, "0")}`,
+      pickupOtp: confirmation.pickupOtp,
+      counterNumber: order.pickupCounterNumber,
+      slot,
+      message: "Captured payment reconciled successfully",
+    });
+  } catch (error) {
+    if (error instanceof CheckoutError) {
+      return response.status(error.statusCode).json({ message: error.message });
+    }
+    if (transactionUnavailable(error)) {
+      return response.status(503).json({ message: "Payment reconciliation requires MongoDB Atlas or a replica-set database" });
+    }
+    console.error("Reconciling payment failed:", error);
+    return response.status(500).json({ message: "Could not reconcile the captured payment" });
+  }
+});
+
 module.exports = router;
+module.exports.cleanupStalePendingOrders = cleanupStalePendingOrders;
+module.exports.createSignature = createSignature;
+module.exports.signaturesMatch = signaturesMatch;
+module.exports.nextOrderStatus = nextOrderStatus;
