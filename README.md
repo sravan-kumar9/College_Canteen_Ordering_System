@@ -72,7 +72,6 @@ Project_CanteenMangment/
 ├── server/         # Express API, MongoDB models, auth & payment logic
 ├── student-web/    # Website for students (port 5173)
 ├── admin-web/      # Dashboard for canteen staff (port 5174)
-├── images/         # Food/banner images
 └── README.md       # Project guide
 ```
 
