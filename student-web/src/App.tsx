@@ -427,7 +427,7 @@ function App() {
         key: startResult.keyId,
         amount: startResult.amount,
         currency: startResult.currency,
-        name: 'VBIT Campus Canteen',
+        name: 'XYZ Campus Canteen',
         description: 'Student canteen order',
         order_id: startResult.razorpayOrderId,
         handler: async (paymentResult) => {
@@ -610,10 +610,10 @@ function App() {
   return (
     <main className="page-shell">
       <header className="site-header">
-        <a className="brand" href="/" aria-label="Vignana Bharathi Institute of Technology canteen home">
+        <a className="brand" href="/" aria-label="XYZ Institute of Technology canteen home">
           <img src="/collegeLogo.png" alt="" className="brand-logo" />
           <span className="brand-copy">
-            <strong>Vignana Bharathi Institute of Technology</strong>
+            <strong>XYZ Institute of Technology</strong>
             <span>Campus Canteen</span>
           </span>
         </a>
@@ -646,9 +646,9 @@ function App() {
         <section className="home-specials" aria-label="Home and canteen menu">
           <div className="menu-hero">
             <div className="menu-hero-copy">
-              <p className="dashboard-card-label">VIGNANA BHARATHI OFFICIAL MENU</p>
+              <p className="dashboard-card-label">XYZ INSTITUTE OFFICIAL MENU</p>
               <h1 className="menu-title">Fresh Tiffins, Puffs<br />&amp; Lunch Menu</h1>
-              <p>Order from the Vignana Bharathi Institute of Technology canteen board. Filter the menu by meal type.</p>
+              <p>Order from the XYZ Institute of Technology canteen board. Filter the menu by meal type.</p>
               <a className="browse-menu-link" href="#college-menu">Browse Menu <span aria-hidden="true">&darr;</span></a>
             </div>
             <div className="next-break-card">
@@ -795,8 +795,8 @@ function App() {
             <div className="payment-success-backdrop" role="presentation" onMouseDown={() => setIsPaymentSuccessOpen(false)}>
               <section className="payment-success-modal" role="dialog" aria-modal="true" aria-labelledby="payment-success-title" onMouseDown={(event) => event.stopPropagation()}>
                 <button className="menu-modal-close payment-success-close" type="button" onClick={() => setIsPaymentSuccessOpen(false)} aria-label="Close payment confirmation">×</button>
-                <div className="receipt-brand"><span className="receipt-brand-mark">SC</span><span><strong>VBIT CAMPUS CANTEEN</strong><small>PAYMENT RECEIPT</small></span><b className="receipt-paid">PAID</b></div>
-                <div className="receipt-confirmation"><span className="payment-success-check" aria-hidden="true">✓</span><h2 id="payment-success-title">Order confirmed</h2><p>Thank you for ordering with VBIT Campus Canteen!</p><small>Payment received successfully. Your food will be prepared for the selected pickup window.</small></div>
+                <div className="receipt-brand"><span className="receipt-brand-mark">SC</span><span><strong>XYZ CAMPUS CANTEEN</strong><small>PAYMENT RECEIPT</small></span><b className="receipt-paid">PAID</b></div>
+                <div className="receipt-confirmation"><span className="payment-success-check" aria-hidden="true">✓</span><h2 id="payment-success-title">Order confirmed</h2><p>Thank you for ordering with XYZ Campus Canteen!</p><small>Payment received successfully. Your food will be prepared for the selected pickup window.</small></div>
                 <div className="receipt-divider" aria-hidden="true"><span /><i>✦</i><span /></div>
                 {pickupConfirmation && <div className="payment-pickup-token"><span>Pickup token</span><strong>{pickupConfirmation.pickupToken}</strong><div className="receipt-token-details">{pickupConfirmation.pickupOtp && <small>OTP <b>{pickupConfirmation.pickupOtp}</b></small>}{pickupConfirmation.counterNumber && <small>Counter <b>{pickupConfirmation.counterNumber}</b></small>}</div></div>}
                 <div className="payment-pickup-time"><span>Pickup window</span><strong>{confirmedSlot.serviceDate} · {confirmedSlot.startTime}–{confirmedSlot.endTime}</strong></div>
@@ -806,7 +806,7 @@ function App() {
             </div>
           )}
 
-          <footer className="dashboard-footer"><span>Vignana Bharathi College Canteen &bull; Trupthi Block Ground Floor</span><span>Pre-order cutoff 15 mins before break &bull; Support Desk Ext. 402</span></footer>
+          <footer className="dashboard-footer"><span>XYZ Institute of Technology Canteen &bull; Trupthi Block Ground Floor</span><span>Pre-order cutoff 15 mins before break &bull; Support Desk Ext. 402</span></footer>
         </section>
         ) : (
         <>
@@ -863,7 +863,7 @@ function App() {
           </section>
         </div>}
 
-        <footer className="dashboard-footer"><span>Vignana Bharathi College Canteen &bull; Trupthi Block Ground Floor</span><span>Pre-order cutoff 15 mins before break &bull; Support Desk Ext. 402</span></footer>
+        <footer className="dashboard-footer"><span>XYZ Institute of Technology Canteen &bull; Trupthi Block Ground Floor</span><span>Pre-order cutoff 15 mins before break &bull; Support Desk Ext. 402</span></footer>
         </>
         )}
       </section>
@@ -936,7 +936,7 @@ function App() {
             ) : screen === 'choices' ? (
               <>
                 <p className="card-kicker">GET STARTED</p>
-                <h2>Welcome to<br />your VBIT Canteen.</h2>
+                <h2>Welcome to<br />your XYZ Canteen.</h2>
                 <p className="card-intro">Choose an option to continue with your student account.</p>
                 <div className="choice-buttons">
                   <button className="primary-button" type="button" onClick={() => showScreen('signup')}>Create a student account <span aria-hidden="true">&rarr;</span></button>
@@ -950,7 +950,7 @@ function App() {
               </>
             ) : (
               <>
-                <h2>Welcome to<br />your VBIT Canteen.</h2>
+                <h2>Welcome to<br />your XYZ Canteen.</h2>
                 <p className="card-intro">Sign in to explore the menu, place an order, and plan your pickup.</p>
                 <button className="primary-button" type="button" onClick={() => showScreen('choices')}>Get started <span aria-hidden="true">&rarr;</span></button>
                 <div className="card-divider"><span /> <small>QUICK &amp; EASY</small> <span /></div>

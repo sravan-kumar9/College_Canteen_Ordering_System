@@ -451,7 +451,7 @@ function App() {
     return (
       <main className="login-page">
         <section className="login-card">
-          <img src={collegeLogo} alt="Vignana Bharathi Institute of Technology logo" className="brand-logo login-brand-logo" />
+          <img src={collegeLogo} alt="XYZ Institute of Technology logo" className="brand-logo login-brand-logo" />
           <p className="eyebrow">CANTEEN OWNER</p>
           <h1>Welcome back</h1>
           <p className="muted">Sign in to manage today’s menu and availability.</p>
@@ -471,7 +471,7 @@ function App() {
   return (
     <main className="admin-page">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Vignana Bharathi Institute of Technology canteen owner home"><img src={collegeLogo} alt="Vignana Bharathi Institute of Technology logo" className="brand-logo" /><span><strong>Vignana Bharathi Institute of Technology</strong><small>Campus Canteen · Owner workspace</small></span></a>
+        <a className="brand" href="/" aria-label="XYZ Institute of Technology canteen owner home"><img src={collegeLogo} alt="XYZ Institute of Technology logo" className="brand-logo" /><span><strong>XYZ Institute of Technology</strong><small>Campus Canteen · Owner workspace</small></span></a>
         <button type="button" className="signout-button" onClick={signOut}>Sign out</button>
       </header>
 

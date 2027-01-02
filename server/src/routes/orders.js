@@ -51,6 +51,25 @@ function getRazorpay() {
   return { keyId, client: new Razorpay({ key_id: keyId, key_secret: keySecret }) };
 }
 
+function getRazorpayRequestError(error) {
+  const description = error?.error?.description || error?.response?.data?.error?.description;
+  if (description) {
+    return new CheckoutError(`Razorpay rejected the checkout request: ${description}`, 502);
+  }
+
+  // The Razorpay SDK currently assumes every failed request has an HTTP response.
+  // Network failures therefore surface as a secondary TypeError instead of a useful message.
+  if (error instanceof TypeError && error.message.includes("response")) {
+    return new CheckoutError("Could not reach Razorpay. Check the internet connection and try again.", 503);
+  }
+
+  if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND"].includes(error?.code)) {
+    return new CheckoutError("Could not reach Razorpay. Check the internet connection and try again.", 503);
+  }
+
+  return null;
+}
+
 function getTodayInIndia() {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
@@ -542,6 +561,11 @@ router.post("/checkout", requireAuth, async (request, response) => {
     }
     if (transactionUnavailable(error)) {
       return response.status(503).json({ message: "Checkout requires MongoDB Atlas or a replica-set database" });
+    }
+    const razorpayError = getRazorpayRequestError(error);
+    if (razorpayError) {
+      console.error("Razorpay checkout request failed:", error);
+      return response.status(razorpayError.statusCode).json({ message: razorpayError.message });
     }
     console.error("Starting checkout failed:", error);
     return response.status(500).json({ message: "Could not start checkout" });

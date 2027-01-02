@@ -1,4 +1,4 @@
-# Smart Canteen (VBIT Campus Canteen Ordering System)
+# Smart Canteen (XYZ Institute of Technology Campus Canteen Ordering System)
 
 Smart Canteen is a web application for college students and canteen staff. Students can order food online, pay through Razorpay (test mode), get a pickup token and a 6-digit OTP, and collect their food without standing in long lines.
 
